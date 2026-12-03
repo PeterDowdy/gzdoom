@@ -1,141 +1,147 @@
 name: Continuous Integration
 
-on: [push, pull_request]
+on: [push, workflow_dispatch]
 
+# Hexen HD bundle: self-contained Intel (x86_64) macOS GZDoom.app of hexen-ai 406e14f60.
+# Engine sources are checked out at that fixed commit; this branch only adds CI.
+# libvpx and glib (needed by ZMusic's FluidSynth) are built statically, because Homebrew
+# bottles target the runner's macOS version; MoltenVK (min macOS 12) comes from the Khronos
+# release and ships in Contents/MacOS.
 jobs:
   build:
-    name: ${{ matrix.config.name }} | ${{ matrix.config.build_type }}
-    runs-on: ${{ matrix.config.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        config:
-        - name: Visual Studio 2022
-          os: windows-2022
-          build_type: Release
-
-        - name: Visual Studio 2022
-          os: windows-2022
-          build_type: Debug
-
-        - name: macOS
-          os: macos-14
-          deps_cmdline: brew install libvpx molten-vk vulkan-volk
-          build_type: Release
-
-        - name: macOS
-          os: macos-14
-          extra_options: -G Xcode -DDYN_OPENAL=OFF
-          deps_cmdline: brew install libvpx molten-vk vulkan-volk
-          build_type: Debug
-
-        - name: Linux GCC 9 # oldest version available
-          os: ubuntu-22.04
-          extra_options: -DCMAKE_C_COMPILER=gcc-9 -DCMAKE_CXX_COMPILER=g++-9
-          deps_cmdline: sudo apt-get update && sudo apt-get install libsdl2-dev libvpx-dev libgtk2.0-dev libwebp-dev
-          build_type: RelWithDebInfo
-
-        - name: Linux GCC 12 # last known good
-          os: ubuntu-22.04
-          extra_options: -DCMAKE_C_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12
-          deps_cmdline: sudo apt-get update && sudo apt-get install libsdl2-dev libvpx-dev libgtk-3-dev libwebp-dev
-          build_type: MinSizeRel
-          export_appimage: true
-
-        - name: Linux GCC Latest # rolling default, not actually latest
-          os: ubuntu-latest
-          extra_options: -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
-          deps_cmdline: sudo apt-get update && sudo apt-get install libsdl2-dev libvpx-dev libwebp-dev
-          build_type: Release
-          export_appimage: true
-
-        - name: Linux Clang 11 # oldest version available
-          os: ubuntu-22.04
-          extra_options: -DCMAKE_C_COMPILER=clang-11 -DCMAKE_CXX_COMPILER=clang++-11 -DDYN_OPENAL=OFF
-          deps_cmdline: sudo apt-get update && sudo apt-get install clang-11 libsdl2-dev libvpx-dev libopenal-dev libwebp-dev
-          build_type: Debug
-
-        - name: Linux Clang 15 # last known good
-          os: ubuntu-22.04
-          extra_options: -DCMAKE_C_COMPILER=clang-15 -DCMAKE_CXX_COMPILER=clang++-15
-          deps_cmdline: sudo apt-get update && sudo apt-get install clang-15 libsdl2-dev libvpx-dev libwebp-dev
-          build_type: Release
-          export_appimage: true
-
-        - name: Linux Clang Latest # rolling default, not actually latest
-          os: ubuntu-latest
-          extra_options: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-          deps_cmdline: sudo apt-get update && sudo apt-get install libsdl2-dev libvpx-dev libwebp-dev
-          build_type: Release
-          export_appimage: true
+    name: macOS Intel | Release
+    runs-on: macos-15-intel
+    env:
+      LIBVPX_TAG: v1.15.2
+      MOLTENVK_TAG: v1.4.2
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      GLIB_VERSION: "2.84.4"
 
     steps:
     - uses: actions/checkout@v4
-
-    - name: Install Dependencies
-      shell: bash
-      run: |
-        if [[ -n "${{ matrix.config.deps_cmdline }}" ]]; then
-          eval ${{ matrix.config.deps_cmdline }}
-        fi
-        mkdir build
+      with:
+        ref: 406e14f60555d7054bcec59a8d4fc330dbd6c075
 
     - name: Git describe
       id: ghd
-      uses: proudust/gh-describe@v2
+      shell: bash
+      run: |
+        git log -1 --format='%H %ci %s'
+        uname -m; sw_vers; xcodebuild -version
+        # the fork has no tags; match the Linux/Windows version string (hexen-ai-<hash>)
+        echo "describe=hexen-ai-$(git rev-parse --short=9 HEAD)" >> "$GITHUB_OUTPUT"
+
+    - name: Build static libvpx
+      shell: bash
+      run: |
+        brew list nasm >/dev/null 2>&1 || brew install nasm
+        git clone --depth 1 --branch "$LIBVPX_TAG" https://github.com/webmproject/libvpx.git "$RUNNER_TEMP/libvpx"
+        cd "$RUNNER_TEMP/libvpx"
+        ./configure --prefix="$RUNNER_TEMP/vpx" --enable-static --disable-shared --enable-pic \
+          --disable-examples --disable-tools --disable-docs --disable-unit-tests --disable-vp8-encoder --disable-vp9-encoder \
+          --extra-cflags="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+        make -j4
+        make install
+        ls -l "$RUNNER_TEMP/vpx/lib"
+
+    - name: Build static glib
+      shell: bash
+      run: |
+        # keep Homebrew's glib out of the build so nothing links /usr/local/opt/glib
+        brew uninstall --ignore-dependencies glib 2>/dev/null || true
+        python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" -q install meson ninja
+        export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+        curl -sSL "https://download.gnome.org/sources/glib/${GLIB_VERSION%.*}/glib-$GLIB_VERSION.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+        cd "$RUNNER_TEMP/glib-$GLIB_VERSION"
+        meson setup _build --prefix="$RUNNER_TEMP/glib" --libdir=lib --buildtype=release \
+          -Ddefault_library=static -Dtests=false -Dintrospection=disabled -Dnls=disabled \
+          -Dman-pages=disabled -Ddocumentation=false -Dsysprof=disabled -Dxattr=false \
+          --force-fallback-for=pcre2,libffi,proxy-libintl
+        meson compile -C _build glib-2.0
+        meson install -C _build
+        find "$RUNNER_TEMP/glib/lib" -name '*.a' | sort
+        export PKG_CONFIG_PATH="$RUNNER_TEMP/glib/lib/pkgconfig"
+        pkg-config --static --libs glib-2.0
+        # link the static archives by full path (pkg-config would hand out Homebrew's libintl/pcre2 dylibs)
+        L="$RUNNER_TEMP/glib/lib"
+        for a in libglib-2.0.a libintl.a libpcre2-8.a; do test -f "$L/$a" || { echo "missing $L/$a"; exit 1; }; done
+        GLIB_STATIC_LIBS="$L/libglib-2.0.a $L/libintl.a $L/libpcre2-8.a -liconv -lm -framework Foundation -framework CoreFoundation -framework AppKit -framework Carbon"
+        echo "glib static libs: $GLIB_STATIC_LIBS"
+        echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+        echo "GLIB_STATIC_LIBS=$GLIB_STATIC_LIBS" >> "$GITHUB_ENV"
+
+    - name: Fetch MoltenVK
+      shell: bash
+      run: |
+        # ZVulkan links Vulkan::Vulkan on Apple; use the Khronos MoltenVK release (headers + dylib,
+        # install name @rpath/libMoltenVK.dylib) and ship that dylib inside the app.
+        curl -sSL -o "$RUNNER_TEMP/moltenvk.tar" "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_TAG/MoltenVK-macos.tar"
+        mkdir "$RUNNER_TEMP/mvk" && tar -xf "$RUNNER_TEMP/moltenvk.tar" -C "$RUNNER_TEMP/mvk"
+        echo "MVK_INC=$RUNNER_TEMP/mvk/MoltenVK/MoltenVK/include" >> "$GITHUB_ENV"
+        echo "MVK_LIB=$RUNNER_TEMP/mvk/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" >> "$GITHUB_ENV"
+        ls -l "$RUNNER_TEMP/mvk/MoltenVK/MoltenVK/dynamic/dylib/macOS/"
 
     - name: Configure
       shell: bash
       run: |
-        cmake -B build -DCMAKE_BUILD_TYPE=${{ matrix.config.build_type }} -DPK3_QUIET_ZIPDIR=ON ${{ matrix.config.extra_options }} .
+        cmake -B build -DCMAKE_BUILD_TYPE=Release -DPK3_QUIET_ZIPDIR=ON \
+          -DVPX_INCLUDE_DIR="$RUNNER_TEMP/vpx/include" -DVPX_LIBRARIES="$RUNNER_TEMP/vpx/lib/libvpx.a" \
+          -DVulkan_INCLUDE_DIR="$MVK_INC" -DVulkan_LIBRARY="$MVK_LIB" \
+          -DVulkan_MoltenVK_INCLUDE_DIR="$MVK_INC" -DVulkan_MoltenVK_LIBRARY="$MVK_LIB" \
+          -DCMAKE_SHARED_LINKER_FLAGS="$GLIB_STATIC_LIBS" .
+        grep -i 'glib' build/CMakeCache.txt || true
 
     - name: Build
       shell: bash
       run: |
         export GIT_DESCRIBE="${{ steps.ghd.outputs.describe }}"
-        export MAKEFLAGS=--keep-going
-        cmake --build build --config ${{ matrix.config.build_type }} --parallel 3
+        set -o pipefail
+        cmake --build build --config Release --parallel 4 -- -k 2>&1 | tee build.log
+
+    - name: Compile errors
+      if: failure()
+      shell: bash
+      run: |
+        grep -n -E 'error:|error [A-Z][0-9]+|Error [0-9]+' build.log | head -200 || true
+
+    - name: Bundle MoltenVK and check
+      shell: bash
+      run: |
+        APP=build/gzdoom.app
+        M=$APP/Contents/MacOS
+        cp "$MVK_LIB" $M/
+        find "$RUNNER_TEMP/mvk" -iname 'LICENSE*' | head -1 | xargs -I{} cp {} $APP/Contents/Resources/MoltenVK-LICENSE.txt
+        cp LICENSE $APP/Contents/Resources/GZDOOM-LICENSE.txt
+        codesign --force --deep -s - $APP
+        ls -lR $APP
+        bad=0
+        for f in $M/*; do
+          if file "$f" | grep -q Mach-O; then
+            echo "== $f"; file "$f"; otool -L "$f"
+            otool -l "$f" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' | grep -E 'minos|version|platform' || true
+            otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/System/|/usr/lib/|@rpath/|@executable_path/|@loader_path/)' && bad=1 || true
+          fi
+        done
+        [ $bad = 0 ] || { echo "non-bundled dylib reference found"; exit 1; }
 
     - name: Create Package
       shell: bash
       run: |
-        cd build
         mkdir package
-        if [[ "${{ runner.os }}" == 'Windows' ]]; then
-          cp ${{ matrix.config.build_type }}/gzdoom.exe ${{ matrix.config.build_type }}/*.pk3 ${{ matrix.config.build_type }}/zmusic.dll package
-        elif [[ "${{ runner.os }}" == 'macOS' ]]; then
-          if [[ "${{ matrix.config.build_type }}" != 'Release' ]]; then
-            mv ${{ matrix.config.build_type }}/gzdoom.app gzdoom.app
-          fi
-          cp -r gzdoom.app package
-        elif [[ "${{ runner.os }}" == 'Linux' ]]; then
-          if [[ -n "${{ matrix.config.export_appimage }}" ]]; then
-            mkdir AppDir
-            cmake --install . --prefix "$(realpath AppDir)/usr"
-
-            sudo apt-get install libfuse2 # renamed to libfuse2t64 in later releases
-            wget -qO - https://github.com/AppImageCrafters/appimage-builder/releases/download/v1.1.0/appimage-builder-1.1.0-x86_64.AppImage \
-              | tee appimage-builder | sha1sum
-            echo "6f83a789f6c47a745b97d1b0b3f1df2e7eea7a09 appimage-builder" | sha1sum -c -
-            chmod +x appimage-builder
-
-            export GIT_DESCRIBE="${{ steps.ghd.outputs.describe }}"
-            ./appimage-builder --skip-tests --recipe ../tools/AppImageBuilder.yml
-            cp *.AppImage package
-          else
-            cp gzdoom *.pk3 libzmusic.so* package
-          fi
-        fi
+        ditto -c -k --keepParent build/gzdoom.app package/gzdoom-macos-x64.zip
+        ls -l package
 
     - name: Upload Package
       uses: actions/upload-artifact@v4
       with:
-        path: build/package
-        name: ${{ matrix.config.name }} ${{ matrix.config.build_type }}
+        path: package
+        name: gzdoom-macos-x64
+        if-no-files-found: error
 
-    - name: List Build Directory
+    - name: Upload build log
       if: always()
-      shell: bash
-      run: |
-        git status
-        ls -lR build
+      uses: actions/upload-artifact@v4
+      with:
+        path: build.log
+        name: build-log
+        if-no-files-found: ignore
